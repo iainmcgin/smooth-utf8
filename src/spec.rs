@@ -236,6 +236,19 @@ pub proof fn lemma_signbits8(s: Seq<u8>, i: int)
     };
 }
 
+/// A four-way OR has a clear sign-bit mask iff all four words do.
+pub proof fn lemma_or4_sign(a: u64, b: u64, c: u64, d: u64)
+    ensures
+        ((a | b) | (c | d)) & 0x8080_8080_8080_8080u64 == 0 <==>
+            (a & 0x8080_8080_8080_8080u64 == 0 && b & 0x8080_8080_8080_8080u64 == 0
+                && c & 0x8080_8080_8080_8080u64 == 0 && d & 0x8080_8080_8080_8080u64 == 0)
+{
+    assert(((a | b) | (c | d)) & 0x8080_8080_8080_8080u64 == 0 <==>
+        (a & 0x8080_8080_8080_8080u64 == 0 && b & 0x8080_8080_8080_8080u64 == 0
+            && c & 0x8080_8080_8080_8080u64 == 0 && d & 0x8080_8080_8080_8080u64 == 0))
+        by (bit_vector);
+}
+
 /// Spec-level little-endian pack of 4 bytes from `s` at offset `i`.
 pub open spec fn pack32(s: Seq<u8>, i: int) -> u32 {
       (s[i  ] as u32)

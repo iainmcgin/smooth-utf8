@@ -204,6 +204,28 @@ fn straddle_chunk_boundary() {
     check(&v);
 }
 
+/// Long ASCII runs, clean and with one non-ASCII byte at every position, both
+/// from the start and re-entered after a multibyte prefix.
+#[test]
+fn long_ascii_runs() {
+    let lens: &[usize] = if cfg!(miri) {
+        &[130]
+    } else {
+        &[127, 128, 129, 255, 256, 300]
+    };
+    for &len in lens {
+        check(&std::vec![b'a'; len]);
+        let step = if cfg!(miri) { 43 } else { 1 };
+        for pos in (0..len).step_by(step) {
+            check_corruption_shapes(len, pos);
+            let mut v = std::vec![b'a'; len + 2];
+            v[..2].copy_from_slice("\u{E9}".as_bytes());
+            v[pos + 2] = 0xBF;
+            check(&v);
+        }
+    }
+}
+
 #[test]
 fn slack_garbage_is_masked() {
     // 3 ASCII bytes; slack is non-ASCII garbage. Result must be `true`.

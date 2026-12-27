@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Long ASCII on builds using the portable SWAR scan (the default x86-64 build): ranges of 128 bytes or more are scanned 128 bytes per branch, in an outlined loop that optimized builds vectorize. About 1.9-2.4x faster from 1 KiB up on a Sapphire Rapids VM. Ranges of 16-127 bytes pay one extra length check (at most ~0.3 ns). AVX2 and NEON builds are unaffected.
+- Verus: the new loop is verified; `cargo verus verify` is now 90/0 (was 84/0). The trusted base is unchanged.
+
 ## 0.2.3
 
 - Fix (`feature = "simdutf8"` builds only): outline the simdutf8 delegation behind `#[cold] #[inline(never)]`. With the delegation call and its slice-panic plumbing inline, the public entry points exceeded LLVM's inline-cost threshold and were no longer inlined into callers — and the call boundary cost 1–3 ns per call on sub-threshold inputs — adding 65–230% on top of the validation work itself at 1–32 B (visible in the 0.2.2 full-sweep plots as the gap between the default and `+simdutf8` curves below 64 B). Same-box A/B after the fix: below 8 B the call-boundary penalty is gone, leaving residual deltas of 0.1–0.3 ns with no consistent sign across series (−7% to +18%, code-layout scale); the `+simdutf8` build (benchmarked with `-C target-feature=+avx2`, which the feature does not itself enable) runs 64–127 B 25–35% *faster* than default (the AVX2 prefix scan, previously masked by the call overhead); and a residual 0.3–1.2 ns at 8–16 B remains from the AVX2 scan's 32-byte step granularity — a different, pre-existing mechanism, the x86 analogue of the documented NEON trade-off. Default-feature builds are unaffected.
