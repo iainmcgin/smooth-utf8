@@ -595,6 +595,40 @@ unsafe fn load8(buf: &[u8], at: usize) -> u8 {
     unsafe { raw::load8_raw(buf.as_ptr(), at) }
 }
 
+/// OR of the four words in `buf[at..at+32]`: a sign bit is set iff some byte
+/// is non-ASCII. Written out, not looped, so size-optimized builds keep it
+/// flat; `opt-level` 2 and 3 turn it into vector loads.
+///
+/// # Safety
+/// `at + 32 <= buf.len()`.
+#[cfg_attr(feature = "verus", verus_spec(ret =>
+    requires at + 32 <= buf@.len(), at + 32 <= usize::MAX,
+    ensures ret & SIGN_BITS == 0 <==> all_ascii(buf@, at as int, at + 32),
+))]
+#[inline(always)]
+#[allow(dead_code)] // unused where a SIMD `ascii_skip` replaces the SWAR one
+unsafe fn or32(buf: &[u8], at: usize) -> u64 {
+    da!(at + 32 <= buf.len());
+    // SAFETY: all four loads lie inside `buf[at..at + 32]`.
+    let (a, b, c, d) = unsafe {
+        (
+            load64(buf, at),
+            load64(buf, at + 8),
+            load64(buf, at + 16),
+            load64(buf, at + 24),
+        )
+    };
+    #[cfg(feature = "verus")]
+    proof! {
+        lemma_or4_sign(a, b, c, d);
+        lemma_signbits8(buf@, at as int);
+        lemma_signbits8(buf@, at + 8);
+        lemma_signbits8(buf@, at + 16);
+        lemma_signbits8(buf@, at + 24);
+    }
+    (a | b) | (c | d)
+}
+
 // -- implementation ----------------------------------------------------------
 
 /// Ranges shorter than 8 bytes: no `ascii_skip`, no word loop.

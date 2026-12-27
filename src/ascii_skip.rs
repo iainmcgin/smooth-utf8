@@ -6,7 +6,8 @@
 //! Three implementations, selected at compile time (no runtime dispatch, so
 //! short strings pay no detection overhead):
 //!
-//! - Portable 16-byte SWAR (the default and the Verus-verified path).
+//! - Portable 16-byte SWAR (the default and the Verus-verified path), with a
+//!   128-byte loop for long inputs.
 //! - 32-byte AVX2 `movemask` scan when built with `-C target-feature=+avx2`.
 //! - 32-byte NEON `umaxv` scan on `aarch64` (NEON is mandatory there, so this
 //!   is the default aarch64 build).
@@ -123,10 +124,60 @@ mod imp {
 mod imp {
     #[allow(unused_imports)]
     use super::*;
-    use crate::{load64, SIGN_BITS};
+    use crate::{load64, or32, SIGN_BITS};
 
     #[cfg_attr(feature = "verus", verus_verify)]
     pub const STEP: usize = 16;
+
+    /// Bytes per iteration of [`skip_long`].
+    #[cfg_attr(feature = "verus", verus_verify)]
+    const LONG_STEP: usize = 128;
+
+    /// The scan for inputs of at least [`LONG_STEP`] bytes: same contract as
+    /// [`skip`], but tests 128 bytes per branch, and optimized builds turn the
+    /// OR of the sixteen words into vector instructions. Out of line so the
+    /// inlined entry points only pay for the length check.
+    ///
+    /// # Safety
+    /// `start <= end` and `end <= buf.len()`. (Machine-checked as `requires`
+    /// under `--features verus`.)
+    #[cfg_attr(feature = "verus", verus_spec(q =>
+        requires start <= end, end <= buf@.len(),
+        ensures start <= q, q <= end, all_ascii(buf@, start as int, q as int),
+    ))]
+    #[inline(never)]
+    unsafe fn skip_long(buf: &[u8], start: usize, end: usize) -> usize {
+        da!(start <= end && end <= buf.len());
+        let mut p = start;
+        #[cfg_attr(feature = "verus", verus_spec(
+            invariant
+                start <= p, p <= end, end <= buf@.len(),
+                all_ascii(buf@, start as int, p as int),
+            decreases end - p
+        ))]
+        while end - p >= LONG_STEP {
+            // SAFETY: the four 32-byte blocks are `buf[p..p + LONG_STEP]`, and
+            // `p + LONG_STEP <= end <= buf.len()`.
+            let (a, b, c, d) = unsafe {
+                (
+                    or32(buf, p),
+                    or32(buf, p + 32),
+                    or32(buf, p + 64),
+                    or32(buf, p + 96),
+                )
+            };
+            #[cfg(feature = "verus")]
+            proof! { lemma_or4_sign(a, b, c, d); }
+            let acc = (a | b) | (c | d);
+            if acc & SIGN_BITS != 0 {
+                return p;
+            }
+            #[cfg(feature = "verus")]
+            proof! { lemma_ascii_extend(buf@, start as int, p as int, p + LONG_STEP); }
+            p += LONG_STEP;
+        }
+        p
+    }
 
     /// # Safety
     /// `start <= end` and `end <= buf.len()`. (Machine-checked as `requires`
@@ -139,6 +190,13 @@ mod imp {
     pub unsafe fn skip(buf: &[u8], start: usize, end: usize) -> usize {
         da!(start <= end && end <= buf.len());
         let mut p = start;
+        if end - p < STEP {
+            return p;
+        }
+        if end - p >= LONG_STEP {
+            // SAFETY: this function's own contract.
+            p = unsafe { skip_long(buf, start, end) };
+        }
         #[cfg_attr(feature = "verus", verus_spec(
             invariant
                 start <= p, p <= end, end <= buf@.len(),
