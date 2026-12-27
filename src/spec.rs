@@ -236,6 +236,19 @@ pub proof fn lemma_signbits8(s: Seq<u8>, i: int)
     };
 }
 
+/// A four-way OR has a clear sign-bit mask iff all four words do.
+pub proof fn lemma_or4_sign(a: u64, b: u64, c: u64, d: u64)
+    ensures
+        ((a | b) | (c | d)) & 0x8080_8080_8080_8080u64 == 0 <==>
+            (a & 0x8080_8080_8080_8080u64 == 0 && b & 0x8080_8080_8080_8080u64 == 0
+                && c & 0x8080_8080_8080_8080u64 == 0 && d & 0x8080_8080_8080_8080u64 == 0)
+{
+    assert(((a | b) | (c | d)) & 0x8080_8080_8080_8080u64 == 0 <==>
+        (a & 0x8080_8080_8080_8080u64 == 0 && b & 0x8080_8080_8080_8080u64 == 0
+            && c & 0x8080_8080_8080_8080u64 == 0 && d & 0x8080_8080_8080_8080u64 == 0))
+        by (bit_vector);
+}
+
 /// Spec-level little-endian pack of 4 bytes from `s` at offset `i`.
 pub open spec fn pack32(s: Seq<u8>, i: int) -> u32 {
       (s[i  ] as u32)
@@ -476,6 +489,18 @@ pub open spec fn is_state(s: u64) -> bool {
     ||| s == ST_REJECT ||| s == ST_ACCEPT ||| s == ST_C1
     ||| s == ST_C2 ||| s == ST_E0 ||| s == ST_ED
     ||| s == ST_F0 ||| s == ST_C3 ||| s == ST_F4
+}
+
+/// Eight transitions, over the bytes of `w` from low to high.
+pub open spec fn spec_step_chunk(s: u64, w: u64) -> u64 {
+    let s = spec_step(s, w as u8);
+    let s = spec_step(s, (w >> 8) as u8);
+    let s = spec_step(s, (w >> 16) as u8);
+    let s = spec_step(s, (w >> 24) as u8);
+    let s = spec_step(s, (w >> 32) as u8);
+    let s = spec_step(s, (w >> 40) as u8);
+    let s = spec_step(s, (w >> 48) as u8);
+    spec_step(s, (w >> 56) as u8)
 }
 
 /// DFA transition, defined directly from Table 3-7 byte ranges. Each
@@ -828,6 +853,430 @@ pub proof fn lemma_chunk_snoc(buf: Seq<u8>, start: int, p: int, w: u64, k: int, 
     lemma_trunc_byte64(w, k);
     lemma_pack64_byte(buf, p, k);
     lemma_run_snoc(ST_ACCEPT, buf, start, p + k);
+}
+
+/// Per-chunk form of [`lemma_chunk_snoc`]: eight steps over `w` extend the
+/// run from `[start, p)` to `[start, p + 8)`.
+pub proof fn lemma_chunk_run(buf: Seq<u8>, start: int, p: int, w: u64, prev: u64)
+    requires
+        0 <= start <= p, p + 8 <= buf.len(),
+        w == pack64(buf, p),
+        prev == run(ST_ACCEPT, buf.subrange(start, p)),
+    ensures
+        spec_step_chunk(prev, w) == run(ST_ACCEPT, buf.subrange(start, p + 8)),
+{
+    assert(w >> 0u64 == w) by (bit_vector);
+    let s0 = prev;
+    lemma_chunk_snoc(buf, start, p, w, 0, s0);
+    let s1 = spec_step(s0, w as u8);
+    lemma_chunk_snoc(buf, start, p, w, 1, s1);
+    let s2 = spec_step(s1, (w >> 8) as u8);
+    lemma_chunk_snoc(buf, start, p, w, 2, s2);
+    let s3 = spec_step(s2, (w >> 16) as u8);
+    lemma_chunk_snoc(buf, start, p, w, 3, s3);
+    let s4 = spec_step(s3, (w >> 24) as u8);
+    lemma_chunk_snoc(buf, start, p, w, 4, s4);
+    let s5 = spec_step(s4, (w >> 32) as u8);
+    lemma_chunk_snoc(buf, start, p, w, 5, s5);
+    let s6 = spec_step(s5, (w >> 40) as u8);
+    lemma_chunk_snoc(buf, start, p, w, 6, s6);
+    let s7 = spec_step(s6, (w >> 48) as u8);
+    lemma_chunk_snoc(buf, start, p, w, 7, s7);
+}
+
+/// Once a prefix has driven the DFA to `REJECT`, the whole range is invalid.
+pub proof fn lemma_reject_prefix(buf: Seq<u8>, i: int, j: int, k: int)
+    requires
+        0 <= i <= j <= k <= buf.len(),
+        run(ST_ACCEPT, buf.subrange(i, j)) == ST_REJECT,
+    ensures !is_valid_utf8(buf.subrange(i, k)),
+{
+    lemma_run_join(ST_ACCEPT, buf, i, j, k);
+    lemma_run_reject(buf.subrange(j, k));
+    lemma_run_valid(buf.subrange(i, k));
+}
+
+// ============================================================================
+// Word-parallel scan (`block.rs`): position-local rules
+// ============================================================================
+//
+// `b3 b2 b1 b0` are consecutive input bytes, `b0` the current one.
+
+/// `b0` is a continuation byte exactly when one is owed, and `b1` is not an
+/// always-overlong lead.
+pub open spec fn ok_structure(b3: u8, b2: u8, b1: u8, b0: u8) -> bool {
+    &&& (b1 >= 0xC0 || b2 >= 0xE0 || b3 >= 0xF0) == cont(b0)
+    &&& b1 != 0xC0 && b1 != 0xC1
+}
+
+/// Table 3-7's second-byte ranges, for a `b0` already known to be a
+/// continuation byte when `b1` is a lead.
+pub open spec fn ok_second(b1: u8, b0: u8) -> bool {
+    &&& b1 == 0xE0 ==> b0 >= 0xA0
+    &&& b1 == 0xED ==> b0 <= 0x9F
+    &&& b1 == 0xF0 ==> b0 >= 0x90
+    &&& b1 == 0xF4 ==> b0 <= 0x8F
+    &&& b1 <= 0xF4
+}
+
+pub open spec fn structure_at(s: Seq<u8>, i: int) -> bool {
+    ok_structure(s[i - 3], s[i - 2], s[i - 1], s[i])
+}
+pub open spec fn second_at(s: Seq<u8>, i: int) -> bool { ok_second(s[i - 1], s[i]) }
+
+pub open spec fn structure_range(s: Seq<u8>, i: int, j: int) -> bool {
+    forall |k: int| i <= k < j ==> #[trigger] structure_at(s, k)
+}
+pub open spec fn second_range(s: Seq<u8>, i: int, j: int) -> bool {
+    forall |k: int| i <= k < j ==> #[trigger] second_at(s, k)
+}
+/// No byte of `s[i-1..j-1]` leads a three- or four-byte sequence.
+pub open spec fn no_long_range(s: Seq<u8>, i: int, j: int) -> bool {
+    forall |k: int| i <= k < j ==> #[trigger] s[k - 1] < 0xE0
+}
+pub open spec fn ok_range(s: Seq<u8>, i: int, j: int) -> bool {
+    structure_range(s, i, j) && second_range(s, i, j)
+}
+/// The three bytes before `p` leave no sequence open.
+pub open spec fn closed_at(s: Seq<u8>, p: int) -> bool {
+    s[p - 1] < 0xC0 && s[p - 2] < 0xE0 && s[p - 3] < 0xF0
+}
+
+// -- the words computed by `block.rs` ----------------------------------------
+
+pub open spec fn spec_structure_errors(w: u64, p1: u64, p2: u64, p3: u64) -> u64 {
+    let lead2 = p1 & (p1 << 1);
+    let lead3 = p2 & (p2 << 1) & (p2 << 2);
+    let lead4 = p3 & (p3 << 1) & (p3 << 2) & (p3 << 3);
+    let cont = w & !(w << 1);
+    let ge_c2 = add(p1 & 0x7F7F_7F7F_7F7F_7F7F, 0x3E3E_3E3E_3E3E_3E3E);
+    ((lead2 | lead3 | lead4) ^ cont) | (lead2 & !ge_c2)
+}
+pub open spec fn spec_long_leads(p1: u64) -> u64 { p1 & (p1 << 1) & (p1 << 2) }
+pub open spec fn spec_key(w: u64, p1: u64) -> u64 {
+    ((p1 & 0x1F1F_1F1F_1F1F_1F1F) << 2) | ((w >> 4) & 0x0303_0303_0303_0303)
+}
+pub open spec fn spec_second_byte_errors(w: u64, p1: u64) -> u64 {
+    let key = spec_key(w, p1);
+    let not_e0 = add(key, 0x7E7E_7E7E_7E7E_7E7E);
+    let not_ed = add(key ^ 0x3636_3636_3636_3636, 0x7E7E_7E7E_7E7E_7E7E);
+    let not_f0 = add(key ^ 0x4040_4040_4040_4040, 0x7F7F_7F7F_7F7F_7F7F);
+    let above = add(key, 0x2F2F_2F2F_2F2F_2F2F);
+    spec_long_leads(p1) & !(not_e0 & not_ed & not_f0 & !above)
+}
+
+/// The additions in `block.rs` stay below 2^64: every lane is at most `7F`
+/// before the constant is added.
+pub proof fn lemma_no_overflow(p1: u64)
+    ensures (p1 & 0x7F7F_7F7F_7F7F_7F7F) + 0x3E3E_3E3E_3E3E_3E3E <= u64::MAX
+{
+    assert(p1 & 0x7F7F_7F7F_7F7F_7F7F <= 0x7F7F_7F7F_7F7F_7F7F) by (bit_vector);
+}
+pub proof fn lemma_key_no_overflow(w: u64, p1: u64)
+    ensures
+        spec_key(w, p1) <= 0x7F7F_7F7F_7F7F_7F7F,
+        spec_key(w, p1) ^ 0x3636_3636_3636_3636 <= 0x7F7F_7F7F_7F7F_7F7F,
+        spec_key(w, p1) ^ 0x4040_4040_4040_4040 <= 0x7F7F_7F7F_7F7F_7F7F,
+{
+    assert(({
+        let k = ((p1 & 0x1F1F_1F1F_1F1F_1F1F) << 2) | ((w >> 4) & 0x0303_0303_0303_0303);
+        k <= 0x7F7F_7F7F_7F7F_7F7F && k ^ 0x3636_3636_3636_3636 <= 0x7F7F_7F7F_7F7F_7F7F
+            && k ^ 0x4040_4040_4040_4040 <= 0x7F7F_7F7F_7F7F_7F7F
+    })) by (bit_vector);
+}
+
+/// All sign bits are clear iff each byte's sign bit is clear.
+proof fn lemma_sign_lanes(e: u64)
+    ensures e & 0x8080_8080_8080_8080u64 == 0 <==> (forall |j: int| 0 <= j < 8 ==> #[trigger] byte64(e, j) < 0x80)
+{
+    assert(e & 0x8080_8080_8080_8080 == 0 <==>
+        (((e >> 0) & 0xFF) as u8) < 0x80 && (((e >> 8) & 0xFF) as u8) < 0x80
+        && (((e >> 16) & 0xFF) as u8) < 0x80 && (((e >> 24) & 0xFF) as u8) < 0x80
+        && (((e >> 32) & 0xFF) as u8) < 0x80 && (((e >> 40) & 0xFF) as u8) < 0x80
+        && (((e >> 48) & 0xFF) as u8) < 0x80 && (((e >> 56) & 0xFF) as u8) < 0x80) by (bit_vector);
+    assert(byte64(e, 0) == ((e >> 0) & 0xFF) as u8);
+    assert(byte64(e, 1) == ((e >> 8) & 0xFF) as u8);
+    assert(byte64(e, 2) == ((e >> 16) & 0xFF) as u8);
+    assert(byte64(e, 3) == ((e >> 24) & 0xFF) as u8);
+    assert(byte64(e, 4) == ((e >> 32) & 0xFF) as u8);
+    assert(byte64(e, 5) == ((e >> 40) & 0xFF) as u8);
+    assert(byte64(e, 6) == ((e >> 48) & 0xFF) as u8);
+    assert(byte64(e, 7) == ((e >> 56) & 0xFF) as u8);
+}
+
+/// One lane of [`spec_structure_errors`].
+proof fn lemma_structure_lane(w: u64, p1: u64, p2: u64, p3: u64, j: int)
+    requires 0 <= j < 8,
+    ensures byte64(spec_structure_errors(w, p1, p2, p3), j) < 0x80
+        <==> ok_structure(byte64(p3, j), byte64(p2, j), byte64(p1, j), byte64(w, j)),
+{
+    let sh = (8 * j) as u64;
+    let e = spec_structure_errors(w, p1, p2, p3);
+    let b0 = ((w >> sh) & 0xFF) as u8;
+    let b1 = ((p1 >> sh) & 0xFF) as u8;
+    let b2 = ((p2 >> sh) & 0xFF) as u8;
+    let b3 = ((p3 >> sh) & 0xFF) as u8;
+    assert((((e >> sh) & 0xFF) as u8) < 0x80 <==>
+        (((b1 >= 0xC0 || b2 >= 0xE0 || b3 >= 0xF0) <==> (0x80 <= b0 && b0 <= 0xBF))
+            && b1 != 0xC0 && b1 != 0xC1)) by (bit_vector)
+        requires
+            sh == 0 || sh == 8 || sh == 16 || sh == 24 || sh == 32 || sh == 40 || sh == 48 || sh == 56,
+            b0 == ((w >> sh) & 0xFF) as u8, b1 == ((p1 >> sh) & 0xFF) as u8,
+            b2 == ((p2 >> sh) & 0xFF) as u8, b3 == ((p3 >> sh) & 0xFF) as u8,
+            e == (((p1 & (p1 << 1)) | (p2 & (p2 << 1) & (p2 << 2))
+                    | (p3 & (p3 << 1) & (p3 << 2) & (p3 << 3))) ^ (w & !(w << 1)))
+                | ((p1 & (p1 << 1))
+                    & !add(p1 & 0x7F7F_7F7F_7F7F_7F7F, 0x3E3E_3E3E_3E3E_3E3E));
+}
+
+/// One lane of [`spec_long_leads`].
+proof fn lemma_long_lane(p1: u64, j: int)
+    requires 0 <= j < 8,
+    ensures byte64(spec_long_leads(p1), j) < 0x80 <==> byte64(p1, j) < 0xE0,
+{
+    let sh = (8 * j) as u64;
+    assert(((((p1 & (p1 << 1) & (p1 << 2)) >> sh) & 0xFF) as u8) < 0x80u8
+        <==> (((p1 >> sh) & 0xFF) as u8) < 0xE0u8) by (bit_vector)
+        requires
+            sh == 0 || sh == 8 || sh == 16 || sh == 24 || sh == 32 || sh == 40 || sh == 48 || sh == 56;
+}
+
+/// One lane of [`spec_second_byte_errors`].
+proof fn lemma_second_lane(w: u64, p1: u64, j: int)
+    requires
+        0 <= j < 8,
+        byte64(p1, j) >= 0xC0 ==> cont(byte64(w, j)),
+    ensures byte64(spec_second_byte_errors(w, p1), j) < 0x80
+        <==> ok_second(byte64(p1, j), byte64(w, j)),
+{
+    let sh = (8 * j) as u64;
+    let e = spec_second_byte_errors(w, p1);
+    let key = spec_key(w, p1);
+    let b0 = ((w >> sh) & 0xFF) as u8;
+    let b1 = ((p1 >> sh) & 0xFF) as u8;
+    assert((((e >> sh) & 0xFF) as u8) < 0x80 <==>
+        ((b1 == 0xE0 ==> b0 >= 0xA0) && (b1 == 0xED ==> b0 <= 0x9F)
+            && (b1 == 0xF0 ==> b0 >= 0x90) && (b1 == 0xF4 ==> b0 <= 0x8F)
+            && b1 <= 0xF4)) by (bit_vector)
+        requires
+            sh == 0 || sh == 8 || sh == 16 || sh == 24 || sh == 32 || sh == 40 || sh == 48 || sh == 56,
+            b0 == ((w >> sh) & 0xFF) as u8, b1 == ((p1 >> sh) & 0xFF) as u8,
+            b1 >= 0xC0 ==> 0x80 <= b0 && b0 <= 0xBF,
+            key == ((p1 & 0x1F1F_1F1F_1F1F_1F1F) << 2) | ((w >> 4) & 0x0303_0303_0303_0303),
+            e == (p1 & (p1 << 1) & (p1 << 2))
+                & !(add(key, 0x7E7E_7E7E_7E7E_7E7E)
+                    & add(key ^ 0x3636_3636_3636_3636, 0x7E7E_7E7E_7E7E_7E7E)
+                    & add(key ^ 0x4040_4040_4040_4040, 0x7F7F_7F7F_7F7F_7F7F)
+                    & !add(key, 0x2F2F_2F2F_2F2F_2F2F));
+}
+
+/// `structure_errors` on the four words around `i` checks `s[i..i+8]`.
+pub proof fn lemma_structure_word(s: Seq<u8>, i: int)
+    requires 3 <= i, i + 8 <= s.len(),
+    ensures
+        spec_structure_errors(pack64(s, i), pack64(s, i - 1), pack64(s, i - 2), pack64(s, i - 3))
+            & 0x8080_8080_8080_8080u64 == 0 <==> structure_range(s, i, i + 8),
+{
+    let e = spec_structure_errors(pack64(s, i), pack64(s, i - 1), pack64(s, i - 2), pack64(s, i - 3));
+    lemma_sign_lanes(e);
+    assert forall |j: int| 0 <= j < 8
+        implies (#[trigger] byte64(e, j) < 0x80 <==> structure_at(s, i + j)) by {
+        lemma_structure_lane(pack64(s, i), pack64(s, i - 1), pack64(s, i - 2), pack64(s, i - 3), j);
+        lemma_pack64_byte(s, i, j);
+        lemma_pack64_byte(s, i - 1, j);
+        lemma_pack64_byte(s, i - 2, j);
+        lemma_pack64_byte(s, i - 3, j);
+    }
+    if e & 0x8080_8080_8080_8080u64 == 0 {
+        assert forall |k: int| i <= k < i + 8 implies #[trigger] structure_at(s, k) by {
+            assert(byte64(e, k - i) < 0x80);
+        }
+    }
+    if structure_range(s, i, i + 8) {
+        assert forall |j: int| 0 <= j < 8 implies #[trigger] byte64(e, j) < 0x80 by {
+            assert(structure_at(s, i + j));
+        }
+    }
+}
+
+/// `long_leads` clear means no three- or four-byte lead in `s[i-1..i+7]`.
+pub proof fn lemma_long_word(s: Seq<u8>, i: int)
+    requires 1 <= i, i + 7 <= s.len(),
+    ensures spec_long_leads(pack64(s, i - 1)) & 0x8080_8080_8080_8080u64 == 0 ==> no_long_range(s, i, i + 8),
+{
+    let e = spec_long_leads(pack64(s, i - 1));
+    lemma_sign_lanes(e);
+    if e & 0x8080_8080_8080_8080u64 == 0 {
+        assert forall |k: int| i <= k < i + 8 implies #[trigger] s[k - 1] < 0xE0 by {
+            assert(byte64(e, k - i) < 0x80);
+            lemma_long_lane(pack64(s, i - 1), k - i);
+            lemma_pack64_byte(s, i - 1, k - i);
+        }
+    }
+}
+
+/// `second_byte_errors` checks `s[i..i+8]`, given the structure rule there.
+pub proof fn lemma_second_word(s: Seq<u8>, i: int)
+    requires 3 <= i, i + 8 <= s.len(), structure_range(s, i, i + 8),
+    ensures
+        spec_second_byte_errors(pack64(s, i), pack64(s, i - 1)) & 0x8080_8080_8080_8080u64 == 0
+            <==> second_range(s, i, i + 8),
+{
+    let e = spec_second_byte_errors(pack64(s, i), pack64(s, i - 1));
+    lemma_sign_lanes(e);
+    assert forall |j: int| 0 <= j < 8
+        implies (#[trigger] byte64(e, j) < 0x80 <==> second_at(s, i + j)) by {
+        assert(structure_at(s, i + j));
+        lemma_pack64_byte(s, i, j);
+        lemma_pack64_byte(s, i - 1, j);
+        lemma_second_lane(pack64(s, i), pack64(s, i - 1), j);
+    }
+    if e & 0x8080_8080_8080_8080u64 == 0 {
+        assert forall |k: int| i <= k < i + 8 implies #[trigger] second_at(s, k) by {
+            assert(byte64(e, k - i) < 0x80);
+        }
+    }
+    if second_range(s, i, i + 8) {
+        assert forall |j: int| 0 <= j < 8 implies #[trigger] byte64(e, j) < 0x80 by {
+            assert(second_at(s, i + j));
+        }
+    }
+}
+
+/// ASCII after a closed position satisfies both rules, and stays closed.
+pub proof fn lemma_ascii_ok(s: Seq<u8>, i: int, j: int)
+    requires 3 <= i <= j <= s.len(), closed_at(s, i), all_ascii(s, i, j),
+    ensures ok_range(s, i, j), closed_at(s, j),
+{
+    assert forall |k: int| i <= k < j implies #[trigger] structure_at(s, k) by {
+        assert(s[k] < 0x80);
+        if k - 1 >= i { assert(s[k - 1] < 0x80); }
+        if k - 2 >= i { assert(s[k - 2] < 0x80); }
+        if k - 3 >= i { assert(s[k - 3] < 0x80); }
+    }
+    assert forall |k: int| i <= k < j implies #[trigger] second_at(s, k) by {
+        if k - 1 >= i { assert(s[k - 1] < 0x80); }
+    }
+    if j - 1 >= i { assert(s[j - 1] < 0x80); }
+    if j - 2 >= i { assert(s[j - 2] < 0x80); }
+    if j - 3 >= i { assert(s[j - 3] < 0x80); }
+}
+
+// -- from position-local rules to the automaton ------------------------------
+
+/// The DFA state as a function of the last three bytes, provided the DFA has
+/// not rejected.
+pub open spec fn state_of(b3: u8, b2: u8, b1: u8) -> u64 {
+    if b1 >= 0xC0 { spec_step(ST_ACCEPT, b1) }
+    else if b2 >= 0xF0 { ST_C2 }
+    else if b2 >= 0xE0 { ST_C1 }
+    else if b3 >= 0xF0 { ST_C1 }
+    else { ST_ACCEPT }
+}
+
+/// Every lead among the last three bytes is followed by the continuation
+/// bytes it needs, as far as they have been seen.
+pub open spec fn history_ok(b3: u8, b2: u8, b1: u8) -> bool {
+    &&& b2 >= 0xC0 ==> cont(b1)
+    &&& b3 >= 0xC0 ==> cont(b2)
+    &&& b3 >= 0xE0 ==> cont(b1)
+}
+
+/// One DFA step agrees with the position-local rules: it lands on the state
+/// the new last three bytes describe, or on `REJECT` if a rule is broken.
+proof fn lemma_scan_step(b3: u8, b2: u8, b1: u8, b0: u8)
+    requires history_ok(b3, b2, b1),
+    ensures
+        spec_step(state_of(b3, b2, b1), b0)
+            == (if ok_structure(b3, b2, b1, b0) && ok_second(b1, b0) { state_of(b2, b1, b0) }
+                else { ST_REJECT }),
+        ok_structure(b3, b2, b1, b0) ==> history_ok(b2, b1, b0),
+{
+}
+
+/// Byte `i` of `s[start..]`, or 0 before `start`.
+spec fn back(s: Seq<u8>, start: int, i: int) -> u8 { if i < start { 0 } else { s[i] } }
+
+/// If the DFA has not rejected `s[start..p]`, its state is the one its last
+/// three bytes describe.
+proof fn lemma_run_state(s: Seq<u8>, start: int, p: int)
+    requires
+        0 <= start <= p <= s.len(),
+        run(ST_ACCEPT, s.subrange(start, p)) != ST_REJECT,
+    ensures
+        run(ST_ACCEPT, s.subrange(start, p))
+            == state_of(back(s, start, p - 3), back(s, start, p - 2), back(s, start, p - 1)),
+        history_ok(back(s, start, p - 3), back(s, start, p - 2), back(s, start, p - 1)),
+    decreases p - start
+{
+    if p == start {
+        assert(s.subrange(start, p).len() == 0);
+    } else {
+        lemma_run_snoc(ST_ACCEPT, s, start, p - 1);
+        lemma_run_state(s, start, p - 1);
+        lemma_scan_step(back(s, start, p - 4), back(s, start, p - 3), back(s, start, p - 2), s[p - 1]);
+    }
+}
+
+/// While the rules hold, the DFA does not reject before the last byte.
+proof fn lemma_scan_run(s: Seq<u8>, start: int, from: int, p: int)
+    requires
+        0 <= start, start + 3 <= from <= p <= s.len(),
+        run(ST_ACCEPT, s.subrange(start, from)) != ST_REJECT,
+        ok_range(s, from, p),
+    ensures
+        run(ST_ACCEPT, s.subrange(start, p)) == state_of(s[p - 3], s[p - 2], s[p - 1]),
+        history_ok(s[p - 3], s[p - 2], s[p - 1]),
+    decreases p - from
+{
+    if p == from {
+        lemma_run_state(s, start, p);
+    } else {
+        lemma_scan_run(s, start, from, p - 1);
+        lemma_run_snoc(ST_ACCEPT, s, start, p - 1);
+        assert(structure_at(s, p - 1) && second_at(s, p - 1));
+        lemma_scan_step(s[p - 4], s[p - 3], s[p - 2], s[p - 1]);
+    }
+}
+
+/// A broken rule in `s[from..q]` means the DFA has rejected by `q`.
+proof fn lemma_scan_reject(s: Seq<u8>, start: int, from: int, q: int)
+    requires
+        0 <= start, start + 3 <= from <= q <= s.len(),
+        run(ST_ACCEPT, s.subrange(start, from)) != ST_REJECT,
+        !ok_range(s, from, q),
+    ensures run(ST_ACCEPT, s.subrange(start, q)) == ST_REJECT,
+    decreases q - from
+{
+    lemma_run_snoc(ST_ACCEPT, s, start, q - 1);
+    if ok_range(s, from, q - 1) {
+        lemma_scan_run(s, start, from, q - 1);
+        assert(!(structure_at(s, q - 1) && second_at(s, q - 1)));
+        lemma_scan_step(s[q - 4], s[q - 3], s[q - 2], s[q - 1]);
+    } else {
+        lemma_scan_reject(s, start, from, q - 1);
+    }
+}
+
+/// What `verify_blocks` concludes from its checks: a broken rule anywhere
+/// makes the input invalid, and if all rules hold up to `end` the input is
+/// valid iff it does not stop inside a sequence.
+pub proof fn lemma_scan(s: Seq<u8>, start: int, from: int, q: int, end: int)
+    requires
+        0 <= start, start + 3 <= from <= q <= end <= s.len(),
+        run(ST_ACCEPT, s.subrange(start, from)) != ST_REJECT,
+    ensures
+        !ok_range(s, from, q) ==> !is_valid_utf8(s.subrange(start, end)),
+        q == end && ok_range(s, from, q)
+            ==> (is_valid_utf8(s.subrange(start, end)) <==> closed_at(s, end)),
+{
+    lemma_run_valid(s.subrange(start, end));
+    if !ok_range(s, from, q) {
+        lemma_scan_reject(s, start, from, q);
+        lemma_reject_prefix(s, start, q, end);
+    } else if q == end {
+        lemma_scan_run(s, start, from, end);
+    }
 }
 
 } // verus!
