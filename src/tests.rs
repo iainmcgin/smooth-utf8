@@ -204,6 +204,74 @@ fn straddle_chunk_boundary() {
     check(&v);
 }
 
+/// Every scalar length, and the closest malformed neighbours, at every offset
+/// of lengths around one and two `block::BLOCK`s, on ASCII and on dense
+/// multibyte backgrounds. Covers the DFA/block hand-over, block boundaries
+/// and the overlapping last block.
+#[test]
+fn blocks_every_offset() {
+    let pieces: &[&[u8]] = &[
+        "\u{E9}".as_bytes(),
+        "\u{20AC}".as_bytes(),
+        "\u{1F30D}".as_bytes(),
+        &[0x80],
+        &[0xC1, 0xBF],
+        &[0xC3],
+        &[0xE0, 0x9F, 0xBF],
+        &[0xE2, 0x82],
+        &[0xED, 0xA0, 0x80],
+        &[0xF0, 0x8F, 0xBF, 0xBF],
+        &[0xF0, 0x9F, 0x8C],
+        &[0xF4, 0x90, 0x80, 0x80],
+        &[0xF5, 0x80, 0x80, 0x80],
+    ];
+    let lens: &[usize] = if cfg!(miri) {
+        &[41]
+    } else {
+        &[39, 40, 41, 71, 72, 73, 104, 140]
+    };
+    for &len in lens {
+        for unit in ["a", "\u{E9}", "\u{20AC}", "\u{1F30D}"] {
+            // `unit` repeated to `len` bytes, topped up with ASCII.
+            let mut base = unit.repeat(len / unit.len()).into_bytes();
+            base.resize(len, b'a');
+            check(&base);
+            for piece in pieces {
+                for at in (0..=len - piece.len()).step_by(if cfg!(miri) { 11 } else { 1 }) {
+                    let mut v = base.clone();
+                    v[at..at + piece.len()].copy_from_slice(piece);
+                    check(&v);
+                }
+            }
+        }
+    }
+}
+
+/// All lead/second-byte pairs inside one block, followed by the continuation
+/// bytes the lead asks for: pins `second_byte_errors` lane arithmetic.
+#[test]
+#[cfg(not(miri))] // 65536 cases; `blocks_every_offset` covers the loads
+fn blocks_every_byte_pair() {
+    for lead in 0..=255u8 {
+        for second in 0..=255u8 {
+            for at in [17, 22] {
+                let mut v = [b'a'; 48];
+                v[at] = lead;
+                v[at + 1] = second;
+                if lead >= 0xE0 {
+                    v[at + 2] = 0x80;
+                }
+                if lead >= 0xF0 {
+                    v[at + 3] = 0x80;
+                }
+                // Force the multibyte path from the start.
+                v[..2].copy_from_slice("\u{E9}".as_bytes());
+                assert_eq!(verify(&v), std_ok(&v), "mismatch on {v:x?}");
+            }
+        }
+    }
+}
+
 /// Long ASCII runs, clean and with one non-ASCII byte at every position, both
 /// from the start and re-entered after a multibyte prefix.
 #[test]

@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Long ASCII on builds using the portable SWAR scan (the default x86-64 build): ranges of 128 bytes or more are scanned 128 bytes per branch, in an outlined loop that optimized builds vectorize. About 1.9-2.4x faster from 1 KiB up on a Sapphire Rapids VM. Ranges of 16-127 bytes pay one extra length check (at most ~0.3 ns). AVX2 and NEON builds are unaffected.
-- Verus: the new loop is verified; `cargo verus verify` is now 90/0 (was 84/0). The trusted base is unchanged.
+- Multibyte input on x86-64: ranges with 40 or more bytes left at the first non-ASCII one are validated eight bytes at a time with plain `u64` arithmetic instead of one DFA shift per byte (new module `block`). No intrinsics and no runtime dispatch, and the path is inside the Verus proof. At 4 KiB on a Sapphire Rapids VM: ~2.6x on Cyrillic, ~1.6x on Chinese, Hindi and Korean, ~1.4x on Italian and emoji-heavy text, and ~6x on ASCII with a single early non-ASCII character; more on long varied text, where the old path mispredicts. 8-39 B multibyte ranges cost up to ~0.9 ns more, typically 2-10% (one extra length check); ranges under 8 B are slightly faster (they no longer set up a stack frame). At `opt-level` 2 and `s` the compiler does not vectorize the second-byte check: two-byte scripts still gain, but three-byte scripts take up to ~65% longer at 48 B and ~16% longer on long input. Other targets keep the DFA.
+- Verus: both new paths are verified; `cargo verus verify` is now 128/0 (was 84/0). The trusted base is unchanged.
 
 ## 0.2.3
 

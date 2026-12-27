@@ -22,7 +22,9 @@
 //!   prefer [`SlackBuf`] for new code.
 //!
 //! Both share the same multi-byte path: a shift-encoded DFA (the
-//! Vognsen/Langdale encoding of Höhrmann's UTF-8 automaton).
+//! Vognsen/Langdale encoding of Höhrmann's UTF-8 automaton). On x86-64,
+//! ranges with 40 or more bytes left at the first non-ASCII one are instead
+//! checked eight bytes at a time with plain `u64` arithmetic.
 //!
 //! The crate is `#![no_std]` and zero-dependency by default.
 //!
@@ -133,6 +135,13 @@ use verus_builtin_macros::{proof, verus_spec, verus_verify};
 use vstd::prelude::*;
 
 mod ascii_skip;
+// Used on x86-64 only: that is where it has been measured, and where the
+// DFA's variable shifts are slowest (one per cycle without BMI2).
+#[cfg(any(
+    all(target_arch = "x86_64", target_pointer_width = "64"),
+    feature = "verus"
+))]
+mod block;
 mod raw;
 #[cfg(feature = "verus")]
 pub mod spec;
@@ -669,7 +678,7 @@ unsafe fn verify_short<const PAD: usize>(buf: &[u8], start: usize, end: usize) -
         let bytes = unsafe { load64(buf, start) };
         let mask = SIGN_BITS >> ((8 - left) * 8);
         if bytes & mask != 0 {
-            return verify_multibyte(buf, start, end);
+            return verify_multibyte_short(buf, start, end);
         }
         #[cfg(feature = "verus")]
         proof! {
@@ -691,7 +700,7 @@ unsafe fn verify_short<const PAD: usize>(buf: &[u8], start: usize, end: usize) -
         let lo = unsafe { load32(buf, start) };
         let hi = unsafe { load32(buf, end - 4) };
         if (lo | hi) & 0x8080_8080 != 0 {
-            return verify_multibyte(buf, start, end);
+            return verify_multibyte_short(buf, start, end);
         }
         #[cfg(feature = "verus")]
         proof! {
@@ -710,7 +719,7 @@ unsafe fn verify_short<const PAD: usize>(buf: &[u8], start: usize, end: usize) -
         let lo = unsafe { load16(buf, start) };
         let hi = unsafe { load16(buf, end - 2) };
         if (lo | hi) & 0x8080 != 0 {
-            return verify_multibyte(buf, start, end);
+            return verify_multibyte_short(buf, start, end);
         }
         #[cfg(feature = "verus")]
         proof! {
@@ -728,7 +737,7 @@ unsafe fn verify_short<const PAD: usize>(buf: &[u8], start: usize, end: usize) -
         // SAFETY: `start < end <= buf.len()`.
         let b = unsafe { load8(buf, start) };
         if b >= 0x80 {
-            return verify_multibyte(buf, start, end);
+            return verify_multibyte_short(buf, start, end);
         }
         #[cfg(feature = "verus")]
         proof! {
@@ -852,6 +861,9 @@ unsafe fn verify_impl<const PAD: usize>(buf: &[u8], range: Range<usize>) -> bool
 fn verify_multibyte(buf: &[u8], start: usize, end: usize) -> bool {
     core::str::from_utf8(&buf[start..end]).is_ok()
 }
+
+#[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
+use verify_multibyte as verify_multibyte_short;
 
 // Byte → class (12 classes) and state×class → next-state tables. State values
 // are pre-multiplied by 12 so the transition is a single add+load. Tables are
@@ -1041,6 +1053,26 @@ const fn step(state: u64, byte: u8) -> u64 {
     (row(byte) >> (state & 63)) & 63
 }
 
+/// Eight shift-DFA steps, over the bytes of `w` from low to high.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[cfg_attr(feature = "verus", verus_spec(ret =>
+    requires is_state(state),
+    ensures ret == spec_step_chunk(state, w), is_state(ret),
+))]
+#[inline(always)]
+#[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
+#[allow(clippy::cast_possible_truncation)] // `(w >> 8k) as u8` is byte extraction
+const fn step_chunk(state: u64, w: u64) -> u64 {
+    let state = step(state, w as u8);
+    let state = step(state, (w >> 8) as u8);
+    let state = step(state, (w >> 16) as u8);
+    let state = step(state, (w >> 24) as u8);
+    let state = step(state, (w >> 32) as u8);
+    let state = step(state, (w >> 40) as u8);
+    let state = step(state, (w >> 48) as u8);
+    step(state, (w >> 56) as u8)
+}
+
 /// Slow path: at least one byte at or after `start` has its high bit set.
 ///
 /// Functional contract: returns `is_valid_utf8(buf[start..end])`.
@@ -1057,9 +1089,16 @@ const fn step(state: u64, byte: u8) -> u64 {
 // path finds a high bit). With `verify_impl` `inline(always)`, leaving this
 // out-of-line keeps the per-call-site inlined body to ~40 instructions
 // instead of ~250.
-#[allow(clippy::cast_possible_truncation)] // `(w >> 8k) as u8` is byte extraction
-#[allow(clippy::too_many_lines)] // proof annotations
 fn verify_multibyte(buf: &[u8], start: usize, end: usize) -> bool {
+    #[cfg(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        feature = "verus"
+    ))]
+    if end - start >= block::MIN_LEN {
+        // SAFETY: the branch condition, and `end <= buf.len()` is this
+        // function's contract.
+        return unsafe { block::verify_blocks(buf, start, end) };
+    }
     let mut state = DFA_ACCEPT;
     let mut p = start;
     #[cfg(feature = "verus")]
@@ -1091,32 +1130,8 @@ fn verify_multibyte(buf: &[u8], start: usize, end: usize) -> bool {
             continue;
         }
         #[cfg(feature = "verus")]
-        proof! {
-            assert(w >> 0u64 == w) by (bit_vector);
-            lemma_chunk_snoc(buf@, start as int, p as int, w, 0, state);
-        }
-        state = step(state, w as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 1, state); }
-        state = step(state, (w >> 8) as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 2, state); }
-        state = step(state, (w >> 16) as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 3, state); }
-        state = step(state, (w >> 24) as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 4, state); }
-        state = step(state, (w >> 32) as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 5, state); }
-        state = step(state, (w >> 40) as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 6, state); }
-        state = step(state, (w >> 48) as u8);
-        #[cfg(feature = "verus")]
-        proof! { lemma_chunk_snoc(buf@, start as int, p as int, w, 7, state); }
-        state = step(state, (w >> 56) as u8);
+        proof! { lemma_chunk_run(buf@, start as int, p as int, w, state); }
+        state = step_chunk(state, w);
         p += 8;
         if state == DFA_REJECT {
             #[cfg(feature = "verus")]
@@ -1129,23 +1144,69 @@ fn verify_multibyte(buf: &[u8], start: usize, end: usize) -> bool {
         }
     }
     // Tail: 0..=7 bytes.
+    #[cfg(feature = "verus")]
+    proof! {
+        lemma_run_join(ST_ACCEPT, buf@, start as int, p as int, end as int);
+        lemma_run_valid(buf@.subrange(start as int, end as int));
+    }
+    // SAFETY: `p <= end <= buf.len()`.
+    unsafe { finish_bytewise(state, buf, p, end) }
+}
+
+/// [`verify_multibyte`] for ranges under eight bytes: only the byte loop, in
+/// a function small enough to need no stack frame.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[cfg_attr(feature = "verus", verus_spec(ret =>
+    requires
+        start <= end,
+        end <= buf@.len(),
+    ensures
+        ret == is_valid_utf8(buf@.subrange(start as int, end as int)),
+))]
+#[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
+#[inline(never)]
+fn verify_multibyte_short(buf: &[u8], start: usize, end: usize) -> bool {
+    #[cfg(feature = "verus")]
+    proof! { lemma_run_valid(buf@.subrange(start as int, end as int)); }
+    // SAFETY: `start <= end <= buf.len()` (this function's contract).
+    unsafe { finish_bytewise(DFA_ACCEPT, buf, start, end) }
+}
+
+/// Runs the DFA from `state` over `buf[from..end]`, one byte at a time, and
+/// returns whether it ends in `ACCEPT`.
+///
+/// # Safety
+/// `from <= end` and `end <= buf.len()`.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[cfg_attr(feature = "verus", verus_spec(ret =>
+    requires
+        is_state(state), from <= end, end <= buf@.len(),
+    ensures
+        ret == (run(state, buf@.subrange(from as int, end as int)) == ST_ACCEPT),
+))]
+#[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
+#[inline(always)]
+unsafe fn finish_bytewise(state: u64, buf: &[u8], from: usize, end: usize) -> bool {
+    da!(from <= end && end <= buf.len());
+    let mut s = state;
+    let mut p = from;
+    #[cfg(feature = "verus")]
+    proof! { assert(buf@.subrange(from as int, from as int).len() == 0); }
     #[cfg_attr(feature = "verus", verus_spec(
         invariant
-            start <= p, p <= end, end <= buf@.len(),
-            is_state(state),
-            state == run(ST_ACCEPT, buf@.subrange(start as int, p as int)),
+            from <= p, p <= end, end <= buf@.len(),
+            is_state(s),
+            s == run(state, buf@.subrange(from as int, p as int)),
         decreases end - p
     ))]
     while p < end {
         // SAFETY: `p < end <= buf.len()` (this function's contract).
-        state = step(state, unsafe { load8(buf, p) });
+        s = step(s, unsafe { load8(buf, p) });
         #[cfg(feature = "verus")]
-        proof! { lemma_run_snoc(ST_ACCEPT, buf@, start as int, p as int); }
+        proof! { lemma_run_snoc(state, buf@, from as int, p as int); }
         p += 1;
     }
-    #[cfg(feature = "verus")]
-    proof! { lemma_run_valid(buf@.subrange(start as int, end as int)); }
-    state == DFA_ACCEPT
+    s == DFA_ACCEPT
 }
 
 // -- tests -------------------------------------------------------------------
